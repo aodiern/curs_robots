@@ -51,17 +51,18 @@ setup(
         "jaxlib>=0.4.6",
         "jaxopt",
         "jinja2",
-        "mujoco",
+        "mujoco>=3.2.0",
+        "mujoco-mjx>=3.2.0",
         "numpy",
         "optax",
         "Pillow",
-        "pytinyrenderer",
         "scipy",
         "tensorboardX",
-        "trimesh==3.9.35",
         "typing-extensions",
     ],
     extras_require={
         "develop": ["pytest", "transforms3d"],
+        "generalized": ["trimesh"],
+        "visualize": ["pytinyrenderer", "trimesh"],
     }
 )

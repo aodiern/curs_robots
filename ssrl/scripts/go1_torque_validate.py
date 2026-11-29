@@ -1,3 +1,6 @@
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from omegaconf import DictConfig
 import hydra
 import os
@@ -33,23 +36,21 @@ def validate_model(cfg: DictConfig):
 
     # use 64-bit precision to limit rollout dynamics mismatch
     from jax import config
-    config.update("jax_enable_x64", True)
+    _backend = str(cfg.get('backend', 'mjx'))
+    _x64 = bool(cfg.use_x64) if 'use_x64' in cfg else _backend != 'mjx'
+    config.update("jax_enable_x64", _x64)
     # config.update("jax_debug_nans", True)  # REMOVE
 
     from brax.training.agents.ssrl import train as ssrl
-    from brax.envs.go1_go_fast import Go1GoFast
     from brax.robots.go1 import networks as go1_networks
+    from mjx_go1.factory import build_go1_env
     from brax.training.agents.ssrl import base
     from jax import numpy as jp
     import jax
 
 
     # create env fn
-    env_dict = {'Go1GoFast': Go1GoFast}
-    env_fn = ft.partial(env_dict[cfg.env], backend='generalized')
-    env_kwargs = cfg.env_ssrl
-    env_fn = add_kwargs_to_fn(env_fn, **env_kwargs)
-    env = env_fn(used_cached_systems=True)
+    env = build_go1_env(_backend, cfg.env_ssrl)
 
     for k, v in cfg.ssrl.items():
         if v == 'None' or v == 'none':
@@ -141,6 +142,21 @@ def validate_model(cfg: DictConfig):
     norm_obs_next = next_obs_stack[:, :ms.constants.obs_size]
     scaled_action = env.scale_action(actions)
 
+    if hasattr(env, 'estimate_generalized_contact'):
+        reals = jax.vmap(env.estimate_generalized_contact)(
+            norm_obs, norm_obs_next, scaled_action)
+    else:
+        reals = _brax_constraint_forces(
+            env, norm_obs, norm_obs_next, scaled_action)
+
+    with open(save_path, 'wb') as f:
+        dill.dump((time, preds, reals), f)
+
+
+def _brax_constraint_forces(env, norm_obs, norm_obs_next, scaled_action):
+    import jax
+    from jax import numpy as jp
+
     def est_constraint_forces(norm_obs, norm_obs_next, scaled_action):
         obs = env._denormalize_obs(norm_obs)
         obs_next = env._denormalize_obs(norm_obs_next)
@@ -165,11 +181,8 @@ def validate_model(cfg: DictConfig):
         qf_constraint = state.mass_mx @ qdd - qf_smooth
         return qf_constraint
 
-    reals = jax.vmap(est_constraint_forces)(norm_obs, norm_obs_next,
-                                            scaled_action)
-
-    with open(save_path, 'wb') as f:
-        dill.dump((time, preds, reals), f)
+    return jax.vmap(est_constraint_forces)(
+        norm_obs, norm_obs_next, scaled_action)
 
 
 def add_kwargs_to_fn(partial_fn, **kwargs):

@@ -23,7 +23,6 @@ from brax.base import Box, Convex, Mesh
 from jax import numpy as jp
 import numpy as np
 from scipy import spatial
-import trimesh
 
 
 _BOX_CORNERS = list(itertools.product((-1, 1), (-1, 1), (-1, 1)))
@@ -169,7 +168,7 @@ def convex_hull_2d(points: np.ndarray, normal: np.ndarray) -> np.ndarray:
   return hull_point_idx
 
 
-def _merge_coplanar(tm: trimesh.Trimesh) -> np.ndarray:
+def _merge_coplanar(tm) -> np.ndarray:
   """Merges coplanar facets."""
   if not tm.facets:
     return tm.faces.copy()  # no facets, return faces
@@ -216,6 +215,7 @@ def _merge_coplanar(tm: trimesh.Trimesh) -> np.ndarray:
 
 def _convex_hull(m: Mesh) -> Convex:
   """Creates a convex hull from a mesh."""
+  import trimesh
   tm = trimesh.Trimesh(vertices=m.vert, faces=m.face)
   tm_convex = trimesh.convex.convex_hull(tm)
   vert = tm_convex.vertices.copy()

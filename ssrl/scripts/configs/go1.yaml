@@ -1,6 +1,10 @@
 run_name:
 sweep_name:
 env: Go1GoFast
+# mjx — MuJoCo MJX (JAX, Colab/GPU). generalized — прежний Brax.
+backend: mjx
+# float64 на T4 сильно замедляет MJX и удваивает память.
+use_x64: false
 algo: ssrl
 gpus: '0'
 num_seeds: 1
@@ -201,6 +205,11 @@ ssrl:
   deterministic_eval: True
   hallucination_max_std: -1.0
   zero_final_layer_of_policy: False
+  # checkpoint/resume (Colab/прерываемые сессии): каталог для ms_epoch_NNN.pkl;
+  # для продолжения: ssrl.checkpoint_dir=... ssrl.start_epoch=N ssrl.init_ms_path=.../ms_epoch_NNN.pkl
+  checkpoint_dir: null
+  start_epoch: 0
+  init_ms_path: null
 
 ssrl_model:
   hidden_size: 400
@@ -236,3 +245,23 @@ save_policy:
 
 torque_validate:
   hardware_data: True
+
+model_eval:
+  data_path: null            # путь к ssrl_state.pkl (MbpoState), обязателен
+  retrain: False             # False = использовать модель из pkl
+  state_pkl: null            # отдельно сохранённые веса TrainingState
+  save_state_path: null      # куда сохранить веса после retrain
+  dataset_pkl: null          # собранные переходы (go1_collect_shift_data.py)
+  horizon: 20                # длина авторегрессионной развёртки
+  num_samples: 200           # стартовых состояний из буфера
+  seed: 0
+  x64: False                 # включать только для данных, сохранённых в x64
+  out_prefix: model_error_curve
+
+shift_collect:
+  out_path: shift_data.pkl
+  overrides: '{"friction_range": [0.45, 0.45], "contact_time_const": 0.05}'
+  num_episodes: 4
+  episode_length: 1000
+  deterministic: True
+  seed: 0

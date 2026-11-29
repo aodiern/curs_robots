@@ -1,3 +1,6 @@
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from omegaconf import DictConfig, OmegaConf
 import hydra
 import os
@@ -26,12 +29,14 @@ def validate_model(cfg: DictConfig):
 
     # use 64-bit precision to limit rollout dynamics mismatch
     from jax import config
-    config.update("jax_enable_x64", True)
+    _backend = str(cfg.get('backend', 'mjx'))
+    _x64 = bool(cfg.use_x64) if 'use_x64' in cfg else _backend != 'mjx'
+    config.update("jax_enable_x64", _x64)
     # config.update("jax_debug_nans", True)  # REMOVE
 
     from brax.training.agents.ssrl import train as ssrl
-    from brax.envs.go1_go_fast import Go1GoFast
     from brax.robots.go1 import networks as go1_networks
+    from mjx_go1.factory import build_go1_env
     from brax.training.agents.ssrl import base
     from brax.training.agents.ssrl import losses as ssrl_losses
     from jax import numpy as jp
@@ -44,11 +49,7 @@ def validate_model(cfg: DictConfig):
                config=config_dict)
 
     # create env fn
-    env_dict = {'Go1GoFast': Go1GoFast}
-    env_fn = ft.partial(env_dict[cfg.env], backend='generalized')
-    env_kwargs = cfg.env_ssrl
-    env_fn = add_kwargs_to_fn(env_fn, **env_kwargs)
-    env = env_fn()
+    env = build_go1_env(_backend, cfg.env_ssrl)
 
     for k, v in cfg.ssrl.items():
         if v == 'None' or v == 'none':

@@ -9,7 +9,8 @@ def make_losses(
     ensemble_model: ssrl_networks.EnsembleModel,
     preprocess_fn: lambda x, y: (x, y),
     c: base.Constants,
-    mean_loss_over_horizon: bool = False  # used only for model evaluation
+    mean_loss_over_horizon: bool = False,  # used only for model evaluation
+    return_diagnostics: bool = False  # eval only: per-step error curves
 ):
 
     def model_loss(model_params: types.Params,
@@ -62,6 +63,23 @@ def make_losses(
             for layer, decay in ensemble_model.weight_decays.items():
                 weights = model_params[layer]['kernel']
                 total_loss += 0.5 * decay * jp.sum(weights**2)
+
+        if return_diagnostics:
+            # per-step error curves, shape (horizon,); averaged over
+            # batch/ensemble (and dim for the normalized-norm metric)
+            rel_norm_err = (jp.linalg.norm(error, axis=-1)
+                            / error.shape[-1])
+            diag = {
+                'mse': jp.mean(error**2, axis=(0, 2, 3)),
+                'norm_err': jp.mean(rel_norm_err, axis=(0, 2)),
+                'max_norm_err': jp.max(rel_norm_err, axis=(0, 2)),
+            }
+            if c.model_probabilistic:
+                inv_vars = jp.exp(-logvars)
+                diag['nll'] = (
+                    jp.mean(inv_vars * error**2, axis=(0, 2, 3))
+                    + jp.mean(discount_mask * logvars, axis=(0, 2, 3)))
+            return total_loss, mean_loss, diag
 
         return total_loss, mean_loss
 

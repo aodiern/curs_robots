@@ -1,6 +1,25 @@
 # SSRL
 
-Contains our implementation for Semi-structured Reinforcement Learning (SSRL). Physics simulation and computation of the Lagrangian dynamics are performed using Brax; the code here was forked from the [Brax repository](https://github.com/google/brax).
+Contains our implementation for Semi-structured Reinforcement Learning (SSRL). Go1 physics runs in MuJoCo MJX; the training code was forked from the [Brax repository](https://github.com/google/brax).
+
+## MuJoCo и Google Colab
+
+Физика Go1 по умолчанию считается в **MuJoCo MJX** (`backend: mjx` в `scripts/configs/go1.yaml`). Алгоритм SSRL тот же: белая часть — матрица масс и силы смещения MuJoCo, чёрная часть — нейросеть. Прежний движок Brax включается так: `backend=generalized use_x64=true`.
+
+Ноутбук MJX: [colab/go1_mujoco_colab.ipynb](colab/go1_mujoco_colab.ipynb). Ноутбук Brax: [colab/go1_brax_colab.ipynb](colab/go1_brax_colab.ipynb) (`backend=generalized`, `use_x64=true`, опыт `ssrl_colab_brax`). В Colab нужен GPU (T4). Репозиторий кладётся на диск как zip `MyDrive/SSRL/ssrl_repo.zip` (без `.venv`, `.git`, `outputs`) либо уже лежит в `/content/ssrl`. Ячейка полного прогона не завершается сама и держит обучение в отдельном процессе: краткий обрыв интернета его не останавливает. Параметры опыта — список `OVERRIDES` в ноутбуке; новое имя `STUDY` получает свой каталог `ckpt/<имя>`.
+
+Проверка физики локально, из каталога `ssrl/ssrl`:
+
+```sh
+pip install "mujoco-mjx==$(python -c 'import mujoco; print(mujoco.__version__)')"
+python scripts/go1_mjx_smoke.py
+```
+
+Обучение:
+
+```sh
+python scripts/go1_train.py algo=ssrl render_during_training=false wandb.log_ssrl=false
+```
 
 ## Installation
 

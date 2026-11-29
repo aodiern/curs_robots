@@ -1,0 +1,17 @@
+# Зависимости прогона Go1 SSRL в Google Colab (физика — MuJoCo MJX).
+# JAX с CUDA ставит сам Colab; версию mujoco-mjx держите равной mujoco.
+mujoco>=3.2.0
+mujoco-mjx>=3.2.0
+flax
+optax
+jaxopt
+hydra-core==1.3.2
+omegaconf==2.3.0
+dill==0.3.7
+matplotlib
+etils
+absl-py
+gym
+dm-env
+scipy
+Pillow

@@ -24,7 +24,10 @@ from jax import numpy as jp
 import jax
 import functools
 import math
+import os
 import time
+
+import dill
 
 Metrics = types.Metrics
 
@@ -86,7 +89,10 @@ def train(
     zero_final_layer_of_policy: bool = False,
     progress_fn: Callable[[int, Metrics], None] = lambda *args: None,
     policy_params_fn: Callable[..., None] = lambda *args: None,
-    eval_env: Optional[envs.Env] = None
+    eval_env: Optional[envs.Env] = None,
+    checkpoint_dir: Optional[str] = None,
+    init_ms: Optional[base.MbpoState] = None,
+    start_epoch: int = 0
 ):
     """ssrl training.
 
@@ -232,28 +238,50 @@ def train(
         return (training_state, sac_ts, env_state, env_buffer_state,
                 model_buffer_state, key)
 
-    local_key, env_key, prefill_key = jax.random.split(ms.local_key, 3)
-    env_keys = jax.random.split(env_key, num_envs)
-    env_state = ms.env.reset(env_keys)
-    ms = ms.replace(local_key=local_key)
-    (training_state, sac_ts, env_state, env_buffer_state,
-     model_buffer_state, _) = prefill_env_buffer(
-        ms.training_state, ms.sac_state.training_state, env_state,
-        ms.env_buffer_state, ms.sac_state.buffer_state, prefill_key,
-        ms.constants.deterministic_in_env)
-    ms = ms.replace(training_state=training_state,
-                    sac_state=ms.sac_state.replace(
-                        training_state=sac_ts,
-                        buffer_state=model_buffer_state),
-                    env_buffer_state=env_buffer_state)
-    env_buffer_size = ms.env_buffer.size(env_buffer_state)
-    logging.info('env buffer size after init exploration %s', env_buffer_size)
+    if init_ms is None:
+        local_key, env_key, prefill_key = jax.random.split(ms.local_key, 3)
+        env_keys = jax.random.split(env_key, num_envs)
+        env_state = ms.env.reset(env_keys)
+        ms = ms.replace(local_key=local_key)
+        (training_state, sac_ts, env_state, env_buffer_state,
+         model_buffer_state, _) = prefill_env_buffer(
+            ms.training_state, ms.sac_state.training_state, env_state,
+            ms.env_buffer_state, ms.sac_state.buffer_state, prefill_key,
+            ms.constants.deterministic_in_env)
+        ms = ms.replace(training_state=training_state,
+                        sac_state=ms.sac_state.replace(
+                            training_state=sac_ts,
+                            buffer_state=model_buffer_state),
+                        env_buffer_state=env_buffer_state)
+        env_buffer_size = ms.env_buffer.size(env_buffer_state)
+        logging.info('env buffer size after init exploration %s',
+                     env_buffer_size)
+    else:
+        # init_ms is a checkpoint dict of array states (params, optimizer
+        # and buffer states); closures/jit objects (evaluator, buffers,
+        # constants) are rebuilt fresh at initialize and reused here
+        ck = init_ms
+        if num_epochs is not None:
+            # allow extending/shortening the schedule on resume
+            ms = ms.replace(
+                constants=ms.constants.replace(num_epochs=num_epochs))
+        ms = ms.replace(
+            training_state=ck['training_state'],
+            sac_state=ms.sac_state.replace(
+                training_state=ck['sac_training_state'],
+                buffer_state=ck['sac_buffer_state']),
+            env_buffer_state=ck['env_buffer_state'],
+            local_key=ck['local_key'],
+            model_horizon=ck['model_horizon'])
+        env_keys = jax.random.split(ms.local_key, num_envs)
+        env_state = ms.env.reset(env_keys)
+        logging.info('resuming ssrl from checkpoint at epoch %s', start_epoch)
 
     # Training loop
     num_evals_after_init = max(num_evals - 1, 1)
     eval_threshold = ms.constants.num_epochs / num_evals_after_init
     training_walltime = 0
-    for epoch in range(ms.constants.num_epochs):
+    for epoch in range(start_epoch, ms.constants.num_epochs):
 
         # Update model horizon
         ms = update_model_horizon(ms, epoch)
@@ -262,6 +290,27 @@ def train(
         (ms, training_metrics, training_walltime,
          env_state) = sim_training_epoch_with_timing(
             ms, training_walltime, env_state)
+
+        # Save training state checkpoint (for resuming in time-limited
+        # sessions, e.g. Google Colab)
+        if checkpoint_dir is not None:
+            try:
+                os.makedirs(checkpoint_dir, exist_ok=True)
+                ckpath = os.path.join(
+                    checkpoint_dir, f'ms_epoch_{epoch + 1:03d}.pkl')
+                ckpt = dict(
+                    epoch=epoch + 1,
+                    training_state=ms.training_state,
+                    sac_training_state=ms.sac_state.training_state,
+                    sac_buffer_state=ms.sac_state.buffer_state,
+                    env_buffer_state=ms.env_buffer_state,
+                    local_key=ms.local_key,
+                    model_horizon=ms.model_horizon)
+                with open(ckpath, 'wb') as f:
+                    dill.dump(ckpt, f)
+                logging.info('ssrl checkpoint saved: %s', ckpath)
+            except Exception as e:  # pylint: disable=broad-except
+                logging.warning('ssrl checkpoint failed: %s', e)
 
         # Run evals evenly spaced between epochs
         if ((epoch != 0 or num_evals >= ms.constants.num_epochs)

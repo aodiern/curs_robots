@@ -40,14 +40,40 @@ def _in_jit() -> bool:
   """Returns true if currently inside a jax.jit call or jit is disabled."""
   if jax.config.jax_disable_jit:
     return True
-  return 'DynamicJaxprTrace' in str(
-      jax.core.thread_local_state.trace_state.trace_stack
-  )
+  try:
+    stack = jax.core.thread_local_state.trace_state.trace_stack
+  except AttributeError:
+    try:
+      from jax._src import core as jax_core
+      stack = jax_core.thread_local_state.trace_state.trace_stack
+    except (ImportError, AttributeError):
+      return False
+  return 'DynamicJaxprTrace' in str(stack)
+
+
+def _tracer_types():
+  """BatchTracer исчез из публичного API новых JAX. Трассеры там — ndarray."""
+  found = []
+  for dotted in (
+      'jax.interpreters.batching',
+      'jax._src.interpreters.batching',
+  ):
+    try:
+      module = __import__(dotted, fromlist=['BatchTracer'])
+    except ImportError:
+      continue
+    tracer = getattr(module, 'BatchTracer', None)
+    if tracer is not None and tracer not in found:
+      found.append(tracer)
+  return tuple(found)
+
+
+_TRACER_TYPES = _tracer_types()
 
 
 def _which_np(*args):
   checker = lambda a: (
-      isinstance(a, (jnp.ndarray, jax.interpreters.batching.BatchTracer)) and
+      isinstance(a, (jnp.ndarray,) + _TRACER_TYPES) and
       not isinstance(a, onp.ndarray))
   if builtins.any(jax.tree_util.tree_leaves(tree_map(checker, args))):
     return jnp

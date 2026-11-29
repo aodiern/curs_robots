@@ -1,11 +1,13 @@
 import os
-from omegaconf import DictConfig, OmegaConf
+import sys
 from datetime import datetime
-import functools as ft
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from omegaconf import DictConfig, OmegaConf
+import functools as ft
+import dill
 import hydra
 import wandb
-import dill
 
 
 def int_multiply(x, y):
@@ -20,21 +22,54 @@ def train_go1(cfg: DictConfig):
 
     # set environment variables before loading anything from jax/brax
     # os.environ["XLA_FLAGS"] = '--xla_gpu_deterministic_ops=true'
+    backend = str(cfg.get('backend', 'mjx'))
+    use_x64 = bool(cfg.use_x64) if 'use_x64' in cfg else backend != 'mjx'
     os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-    os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] = ".90"
+    os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] = (
+        ".80" if backend == 'mjx' else ".90")
     if 'CUDA_VISIBLE_DEVICES' not in os.environ:
         os.environ["CUDA_VISIBLE_DEVICES"] = str(cfg.gpus)
 
-    # use 64-bit precision to limit rollout dynamics mismatch
     from jax import config
-    config.update("jax_enable_x64", True)
+    config.update("jax_enable_x64", use_x64)
+    import jax
+    # В JAX новых Colab jax.tree_map снят. Вызовы в Brax идут как jax.tree_map.
+    if not hasattr(jax, 'tree_map'):
+        jax.tree_map = jax.tree_util.tree_map
+        jax.tree_flatten = jax.tree_util.tree_flatten
+        jax.tree_unflatten = jax.tree_util.tree_unflatten
+        jax.tree_leaves = jax.tree_util.tree_leaves
+        jax.tree_structure = jax.tree_util.tree_structure
+    # JAX 0.11 убрал часть jax.core.*. Flax в Colab всё ещё зовёт старые имена.
+    # Подмодуль extend не появляется через getattr(jax, 'extend'): его надо импортировать.
+    try:
+        import jax.extend.core as _extend_core
+    except ImportError:
+        _extend_core = None
+    if _extend_core is not None:
+        import jax.core as _jax_core
+        for _name in (
+            'get_opaque_trace_state',
+            'find_top_trace',
+            'concrete_or_error',
+            'check_jaxpr',
+            'valid_jaxtype',
+            'no_effects',
+        ):
+            _replacement = getattr(_extend_core, _name, None)
+            if _replacement is None:
+                continue
+            try:
+                getattr(_jax_core, _name)
+            except Exception:
+                setattr(_jax_core, _name, _replacement)
 
-    from brax.envs.go1_go_fast import Go1GoFast
     from brax.training.agents.sac2 import train as sac
     from brax.training.agents.ssrl import train as ssrl
     from brax.robots.go1 import networks as go1_networks
     from brax.evaluate import evaluate
     from brax.io import html
+    from mjx_go1.factory import build_go1_env
     import jax
 
     if cfg.algo == 'sac':
@@ -52,26 +87,34 @@ def train_go1(cfg: DictConfig):
         eplen = cfg.ssrl.episode_length
         deterministic_eval = cfg.ssrl.deterministic_eval
 
+    import signal
+    if hasattr(signal, 'SIGHUP'):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
     run_name = cfg.algo + '_' + datetime.now().strftime("%Y-%m-%d_%H%M_%S")
     if cfg.run_name is not None:
         run_name = cfg.run_name
 
-    # start wandb
+    # start wandb. Сеть для обучения не нужна: сбой логирования его не останавливает.
     if use_wandb:
-        config_dict = OmegaConf.to_container(cfg, resolve=True,
-                                             throw_on_missing=True)
-        wandb.init(project=('go1_' + cfg.algo),
-                   entity=cfg.wandb.entity,
-                   name=run_name,
-                   config=config_dict)
+        os.environ.setdefault('WANDB_INIT_TIMEOUT', '30')
+        try:
+            config_dict = OmegaConf.to_container(cfg, resolve=True,
+                                                 throw_on_missing=True)
+            wandb.init(project=('go1_' + cfg.algo),
+                       entity=cfg.wandb.entity,
+                       name=run_name,
+                       config=config_dict,
+                       settings=wandb.Settings(init_timeout=30))
+        except Exception as exc:
+            print(f'wandb недоступен ({exc}), обучение продолжится без него')
+            use_wandb = False
     print(OmegaConf.to_yaml(cfg))
-    print(f"Running on GPU {os.environ['CUDA_VISIBLE_DEVICES']}")
+    print(f"backend={backend} x64={use_x64} devices={jax.devices()}")
 
-    # create env fn
-    env_dict = {'Go1GoFast': Go1GoFast}
-    env_fn = ft.partial(env_dict[cfg.env], backend='generalized')
-    env_fn = add_kwargs_to_fn(env_fn, **env_kwargs)
-    env = env_fn()
+    if cfg.env != 'Go1GoFast':
+        raise ValueError(f'Неизвестное окружение: {cfg.env}')
+    env = build_go1_env(backend, env_kwargs)
 
     # progress functions
     best_reward = -float('inf')
@@ -80,6 +123,7 @@ def train_go1(cfg: DictConfig):
     epoch = 0
 
     def progress(num_steps, metrics):
+        nonlocal use_wandb
         metrics['steps'] = num_steps
         print("Steps / Eval: ", num_steps)
         if 'eval/episode_reward' in metrics:
@@ -93,10 +137,15 @@ def train_go1(cfg: DictConfig):
                 / (eplen / cfg.common.action_repeat)
             )
         if use_wandb and cfg.num_seeds == 1:
-            wandb.log(metrics)
+            try:
+                wandb.log(metrics)
+            except Exception as exc:
+                print(f'wandb.log пропущен: {exc}')
+                use_wandb = False
 
     def policy_params_fn(current_step, make_policy, params, metrics):
         nonlocal epoch
+        nonlocal use_wandb
 
         # store the best policy when using domain curriculum
         nonlocal best_reward_domain_curr
@@ -123,6 +172,7 @@ def train_go1(cfg: DictConfig):
 
         # render evals
         if (use_wandb and cfg.render_during_training
+                and backend == 'generalized'
                 and epoch % cfg.render_epoch_interval == 0):
             key = jax.random.PRNGKey(cfg.render_seed)
             eval_results = evaluate(
@@ -140,8 +190,12 @@ def train_go1(cfg: DictConfig):
             render_html = html.render(env.sys.replace(dt=env.dt),
                                       pipeline_states,
                                       height=500)
-            wandb.log(
-                {f"Render at step {current_step}": wandb.Html(render_html)})
+            try:
+                wandb.log(
+                    {f"Render at step {current_step}": wandb.Html(render_html)})
+            except Exception as exc:
+                print(f'wandb.log пропущен: {exc}')
+                use_wandb = False
 
         epoch += 1
 
@@ -171,6 +225,15 @@ def train_go1(cfg: DictConfig):
 
         dynamics_fn = env.make_ssrl_dynamics_fn(cfg.ssrl_dynamics_fn)
 
+        # optional resume from a per-epoch checkpoint (ssrl.start_epoch
+        # must be set to the epoch encoded in the checkpoint filename)
+        init_ms = None
+        init_ms_path = cfg.ssrl.get('init_ms_path', None)
+        if init_ms_path:
+            with open(init_ms_path, 'rb') as f:
+                init_ms = dill.load(f)
+            print(f'Resuming ssrl from {init_ms_path}')
+
         # make networks
         (sac_network_factory,
          model_network_factory) = go1_networks.ssrl_network_factories(cfg)
@@ -183,7 +246,9 @@ def train_go1(cfg: DictConfig):
 
         # perform training
         train_fn = ft.partial(ssrl.train)
-        train_fn = add_kwargs_to_fn(train_fn, **cfg.ssrl)
+        train_fn = add_kwargs_to_fn(
+            train_fn,
+            **{k: v for k, v in cfg.ssrl.items() if k != 'init_ms_path'})
         model_horizon_fn = ssrl.make_linear_threshold_fn(
             cfg.ssrl_linear_threshold_fn.start_epoch,
             cfg.ssrl_linear_threshold_fn.end_epoch,
@@ -205,6 +270,7 @@ def train_go1(cfg: DictConfig):
             model_horizon_fn=model_horizon_fn,
             hallucination_updates_per_training_step=hupts_fn,
             sac_training_state=sac_ts,
+            init_ms=init_ms,
             model_network_factory=model_network_factory,
             sac_network_factory=sac_network_factory,
             progress_fn=progress,
